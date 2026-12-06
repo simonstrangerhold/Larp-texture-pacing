@@ -266,10 +266,27 @@ mod tests {
     }
 }
 
+/// `LARP_STALL_MS=<ms>` (at least 200; the watcher looks every 100 ms): the
+/// milliseconds without a new frame after which a stall is said, in place of
+/// `LARP_STALL_S`'s whole seconds, for freezes of a fraction of a second. At
+/// most [`MS_REPORTS`] are said in a run. 0 or not given: `LARP_STALL_S` rules.
+fn after_ms() -> u128 {
+    static MS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_STALL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u128>().ok())
+            .map_or(0, |ms| if ms == 0 { 0 } else { ms.max(200) })
+    })
+}
+
+/// The most stalls said by `LARP_STALL_MS` in a run (said at once, not again).
+const MS_REPORTS: u32 = 400;
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
+    if after_s() == 0 && after_ms() == 0 {
         return;
     }
     ONCE.call_once(|| {
@@ -287,6 +304,15 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    continue;
+                }
+                if after_ms() > 0 {
+                    static SAID_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let ms = since.elapsed().as_millis();
+                    if said == 0 && ms >= after_ms() && SAID_MS.fetch_add(1, Relaxed) < MS_REPORTS {
+                        said = 2;
+                        say(&format!("no frame begun for {ms} ms (frame {frame})"));
+                    }
                     continue;
                 }
                 let s = since.elapsed().as_secs();
