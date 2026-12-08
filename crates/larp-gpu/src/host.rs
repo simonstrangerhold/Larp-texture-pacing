@@ -7549,11 +7549,15 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
-            // Batch uploads to bound per-submission work (LARP_TEXTURE_SEND_BATCH_SIZE).
-            // Default 8: a streaming burst becomes several smaller submissions
-            // rather than one. A single chunk can still be long on its own (a
-            // 17.6 ms `texture_send` was measured at 8), so the batch size is
-            // not a bound on the worst single call, only on how much of a burst
+            // `texevents::take` has already bounded how much of the queue
+            // this frame may pop (LARP_TEXTURE_SEND_MAX_PER_FRAME, default 16;
+            // LARP_TEXTURE_SEND_MAX_MB_PER_FRAME, default 32): the rest waits
+            // in the queue for later frames. Batch what did come to bound
+            // per-submission work (LARP_TEXTURE_SEND_BATCH_SIZE). Default 8: a
+            // streaming burst becomes several smaller submissions rather than
+            // one. A single chunk can still be long on its own (a 17.6 ms
+            // `texture_send` was measured at 8), so the batch size is not a
+            // bound on the worst single call, only on how much of a burst
             // lands in one.
             static BATCH_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let batch_size = *BATCH_SIZE.get_or_init(|| {

@@ -1001,6 +1001,12 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    /// The frame whose drain budget has been spent, and how much of it:
+    /// uploads and their bytes taken by [`take`] in that frame
+    /// (`LARP_TEXTURE_SEND_MAX_PER_FRAME`, `LARP_TEXTURE_SEND_MAX_MB_PER_FRAME`).
+    drain_frame: u64,
+    drain_count: u64,
+    drain_bytes: u64,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -3613,9 +3619,65 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+/// The most uploads and upload bytes one frame's submissions take from the
+/// queue (`LARP_TEXTURE_SEND_MAX_PER_FRAME`, default 16;
+/// `LARP_TEXTURE_SEND_MAX_MB_PER_FRAME`, default 32 MiB). 0 on either is no
+/// limit on that dimension. Uploads over the budget wait in the queue for
+/// later frames, so a streaming burst no longer drains in one submission.
+fn drain_budget() -> (u64, u64) {
+    static BUDGET: OnceLock<(u64, u64)> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let count = std::env::var("LARP_TEXTURE_SEND_MAX_PER_FRAME")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(16);
+        let mb = std::env::var("LARP_TEXTURE_SEND_MAX_MB_PER_FRAME")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(32);
+        tracing::info!(
+            max_uploads = count,
+            max_mb = mb,
+            "texture events: per-frame drain budget (0 is unlimited)"
+        );
+        (count, mb.saturating_mul(1 << 20))
+    })
+}
+
+/// How many of the queue's first uploads a take may pop: up to `max_count`
+/// uploads and `max_bytes` of their memory, always at least one while the
+/// budget has room (an upload over the budget on its own still goes, so the
+/// queue makes progress). `max_count`/`max_bytes` 0: no limit on that one.
+fn take_count(uploads: &[Pending], spent_count: u64, spent_bytes: u64, max_count: u64, max_bytes: u64) -> usize {
+    if uploads.is_empty() {
+        return 0;
+    }
+    let count_left = if max_count == 0 { u64::MAX } else { max_count.saturating_sub(spent_count) };
+    let bytes_left = if max_bytes == 0 { u64::MAX } else { max_bytes.saturating_sub(spent_bytes) };
+    if count_left == 0 || bytes_left == 0 {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    for p in uploads {
+        if n as u64 >= count_left {
+            break;
+        }
+        let size = p.late.shape.size as u64;
+        // The first always goes; the rest only while they fit.
+        if n > 0 && bytes.saturating_add(size) > bytes_left {
+            break;
+        }
+        n += 1;
+        bytes = bytes.saturating_add(size);
+    }
+    n
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
-/// detiled now. None if nothing waits.
+/// detiled now, up to the frame's drain budget (the rest stay queued for
+/// later frames). None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -3630,32 +3692,69 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    let (max_count, max_bytes) = drain_budget();
+    let frame = crate::frame::current();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    // Only the prefix the frame's budget allows is read and taken; the rest
+    // stay queued, in event order, for the next frames.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+        let (take_n, unread): (usize, Vec<Arc<Late>>) = with_queue(|q| {
+            if q.drain_frame != frame {
+                q.drain_frame = frame;
+                q.drain_count = 0;
+                q.drain_bytes = 0;
+            }
+            let take_n = take_count(&q.uploads, q.drain_count, q.drain_bytes, max_count, max_bytes);
+            let unread = q.uploads[..take_n]
+                .iter()
+                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                .map(|p| p.late.clone())
+                .collect();
+            (take_n, unread)
         });
+        if take_n == 0 {
+            // The budget is spent (or nothing waits): the slots the events
+            // wrote still go, the uploads over it wait.
+            let (mirrors, unbind) =
+                with_queue(|q| (std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind)));
+            break (Vec::new(), mirrors, unbind);
+        }
         for late in &unread {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            if q.uploads.len() < take_n
+                || q.uploads[..take_n].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+            {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
-            }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            let taken: Vec<Pending> = q.uploads.drain(..take_n).collect();
+            // The counted bytes go with them; the rest keep the upload
+            // bound (`q.bytes`).
+            let counted: u64 = taken
+                .iter()
+                .map(|p| match *p.late.state() {
+                    Bytes::Read(_, bytes) => bytes,
+                    _ => 0,
+                })
+                .sum();
+            q.bytes = q.bytes.saturating_sub(counted);
+            q.drain_count += taken.len() as u64;
+            q.drain_bytes = q
+                .drain_bytes
+                .saturating_add(taken.iter().map(|p| p.late.shape.size as u64).sum::<u64>());
+            Some((taken, std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind)))
         });
         match taken {
-            Some(taken) => break taken?,
+            Some(taken) => break taken,
             None => continue,
         }
     };
+    if pending.is_empty() && mirrors.is_empty() && unbind.is_empty() {
+        return None;
+    }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
