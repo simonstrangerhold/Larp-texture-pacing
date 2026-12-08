@@ -4275,6 +4275,28 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
 
+/// [`LATE_MOST`], or fewer where `LARP_MAX_FRAMES_IN_FLIGHT` names it: the
+/// most host lists the flights may hold in the air at once, 256 when unset.
+///
+/// The submit path is asynchronous by design and already deeper than a frame:
+/// every list is opened on an allocator it leases until its flight lands
+/// (`crate::allocators`), its upload buffers are retired until its submission
+/// finishes (`retire`), and [`LATE_MOST`] lists may be in the air at once.
+/// There is no one-frame-in-flight ceiling to raise, so this cannot add
+/// overlap; it only lowers how many lists may be in the air. It exists as a
+/// fallback: `LARP_MAX_FRAMES_IN_FLIGHT=1` serialises the sends, the way a
+/// single frame in flight would, for isolating a problem to the overlap.
+fn late_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LARP_MAX_FRAMES_IN_FLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map_or(LATE_MOST, |n| n.min(LATE_MOST))
+    })
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -7528,7 +7550,11 @@ impl Host {
         }
         if !drained.uploads.is_empty() {
             // Batch uploads to bound per-submission work (LARP_TEXTURE_SEND_BATCH_SIZE).
-            // Default 8: keeps ExecuteCommandLists under a few ms per batch.
+            // Default 8: a streaming burst becomes several smaller submissions
+            // rather than one. A single chunk can still be long on its own (a
+            // 17.6 ms `texture_send` was measured at 8), so the batch size is
+            // not a bound on the worst single call, only on how much of a burst
+            // lands in one.
             static BATCH_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let batch_size = *BATCH_SIZE.get_or_init(|| {
                 std::env::var("LARP_TEXTURE_SEND_BATCH_SIZE")
@@ -7566,6 +7592,7 @@ impl Host {
                 let sent = unsafe {
                     (|| -> windows::core::Result<()> {
                         if !to_copy.is_empty() {
+                            let _barriers = crate::submitzones::within(crate::submitzones::Kind::Barriers);
                             list.ResourceBarrier(&to_copy);
                         }
                         for upload in chunk {
@@ -7586,11 +7613,13 @@ impl Host {
                             }
                         }
                         if !to_read.is_empty() {
+                            let _barriers = crate::submitzones::within(crate::submitzones::Kind::Barriers);
                             list.ResourceBarrier(&to_read);
                         }
                         crate::cardzones::layer_close(&list);
                         crate::submitzones::host(|| -> windows::core::Result<()> {
                             list.Close()?;
+                            let _execute = crate::submitzones::within(crate::submitzones::Kind::Execute);
                             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                             Ok(())
                         })?;
@@ -7604,8 +7633,14 @@ impl Host {
                     h.set_sent(number);
                 }
                 keep_small(number, (lease, list), Vec::new());
-                self.card_sent(crate::queues::GRAPHICS);
             }
+            // One signal for the whole drain, behind every chunk's list, not
+            // one per chunk: `Host::card_sent` is the card clock's signal
+            // (what an idle stretch is measured against), so a signal per
+            // chunk only counted chunks and paid a lock and a notify for each.
+            // The lists' own lifetimes are unchanged: each is kept by
+            // `keep_small` and given back once its submission has finished.
+            self.card_sent(crate::queues::GRAPHICS);
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -9571,14 +9606,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else {
             LINE_MOVED.notify_one();
         }

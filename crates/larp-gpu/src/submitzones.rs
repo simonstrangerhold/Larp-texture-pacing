@@ -92,6 +92,10 @@ pub(crate) enum Kind {
     /// A host call of the layer's own: list resets and closes,
     /// `ExecuteCommandLists`, `UpdateTileMappings`, signals.
     Host,
+    /// Barrier recording inside a send: the transitions a list names.
+    Barriers,
+    /// The `ExecuteCommandLists` itself, inside a [`Kind::Host`] call.
+    Execute,
 }
 
 thread_local! {
@@ -229,6 +233,8 @@ pub(crate) fn within(kind: Kind) -> Within {
         Kind::Landings => at!("wait: landings or the card"),
         Kind::Lock => at!("wait: the submission lock"),
         Kind::Host => at!("host call"),
+        Kind::Barriers => at!("record: barriers"),
+        Kind::Execute => at!("record: ExecuteCommandLists"),
     });
     Within { _zone: zone, timed }
 }
@@ -242,7 +248,7 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 /// How many [`Place`]s there are, and so where the [`Kind`]s start in the
 /// timing tables.
 const PLACES: usize = Place::FrameWait as usize + 1;
-const SLOTS: usize = PLACES + 3;
+const SLOTS: usize = PLACES + 5;
 
 /// What a place or kind is called in the report.
 const NAMES: [&str; SLOTS] = [
@@ -275,6 +281,8 @@ const NAMES: [&str; SLOTS] = [
     "WAIT landings/card",
     "WAIT submission lock",
     "host call",
+    "record: barriers",
+    "record: ExecuteCommandLists",
 ];
 
 /// The place's time without a profiler (`LARP_CARD_TIMES`): each place's time
